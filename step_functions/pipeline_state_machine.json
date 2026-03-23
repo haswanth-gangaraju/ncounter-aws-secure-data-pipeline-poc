@@ -1,0 +1,146 @@
+{
+  "Comment": "AWS Secure Data Pipeline — Glue ETL orchestration with error handling and retry logic",
+  "StartAt": "IngestRawToCurated",
+  "States": {
+    "IngestRawToCurated": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${IngestJobName}",
+        "Arguments": {
+          "--raw_bucket.$": "$.raw_bucket",
+          "--curated_bucket.$": "$.curated_bucket",
+          "--source_prefix.$": "$.source_prefix",
+          "--target_prefix": "curated",
+          "--database_name.$": "$.database_name",
+          "--table_name.$": "$.table_name"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["Glue.ConcurrentRunsExceededException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        },
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyIngestionFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "TransformCuratedToRefined",
+      "ResultPath": "$.ingest_result"
+    },
+    "TransformCuratedToRefined": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${TransformJobName}",
+        "Arguments": {
+          "--curated_bucket.$": "$.curated_bucket",
+          "--refined_bucket.$": "$.refined_bucket",
+          "--source_prefix": "curated",
+          "--target_prefix": "refined"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyTransformFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "LoadRefinedToRedshift",
+      "ResultPath": "$.transform_result"
+    },
+    "LoadRefinedToRedshift": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${LoadJobName}",
+        "Arguments": {
+          "--refined_bucket.$": "$.refined_bucket",
+          "--refined_prefix": "refined",
+          "--redshift_secret_arn.$": "$.redshift_secret_arn",
+          "--redshift_jdbc_url.$": "$.redshift_jdbc_url",
+          "--target_schema": "public",
+          "--target_table.$": "$.target_table",
+          "--iam_role_arn.$": "$.iam_role_arn"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 90,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyLoadFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "PipelineSucceeded",
+      "ResultPath": "$.load_result"
+    },
+    "PipelineSucceeded": {
+      "Type": "Succeed",
+      "Comment": "All pipeline stages completed successfully"
+    },
+    "NotifyIngestionFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertTopicArn}",
+        "Subject": "Pipeline FAILED: Ingestion stage",
+        "Message.$": "States.Format('Ingestion job failed: {}', $.error.Cause)"
+      },
+      "Next": "PipelineFailed"
+    },
+    "NotifyTransformFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertTopicArn}",
+        "Subject": "Pipeline FAILED: Transform stage",
+        "Message.$": "States.Format('Transform job failed: {}', $.error.Cause)"
+      },
+      "Next": "PipelineFailed"
+    },
+    "NotifyLoadFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertTopicArn}",
+        "Subject": "Pipeline FAILED: Redshift load stage",
+        "Message.$": "States.Format('Redshift load failed: {}', $.error.Cause)"
+      },
+      "Next": "PipelineFailed"
+    },
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineExecutionFailed",
+      "Cause": "One or more pipeline stages failed. Check SNS alert for details."
+    }
+  }
+}

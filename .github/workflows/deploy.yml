@@ -1,0 +1,158 @@
+name: Data Pipeline CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: eu-west-2
+  PYTHON_VERSION: "3.11"
+  TERRAFORM_VERSION: "1.7.5"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Stage 1: Python unit tests & lint
+  # ---------------------------------------------------------------------------
+  test:
+    name: Unit Tests & Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Lint Glue job scripts
+        run: |
+          flake8 glue_jobs/ --max-line-length=120 --ignore=E501,W503
+          echo "Lint passed"
+
+      - name: Run unit tests
+        run: |
+          pytest tests/ -v --tb=short --junitxml=test-results.xml
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results.xml
+
+  # ---------------------------------------------------------------------------
+  # Stage 2: Terraform validate & plan
+  # ---------------------------------------------------------------------------
+  terraform-plan:
+    name: Terraform Validate & Plan
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        run: |
+          cd terraform/
+          terraform init -input=false
+
+      - name: Terraform Validate
+        run: |
+          cd terraform/
+          terraform validate
+          echo "Terraform configuration is valid"
+
+      - name: Terraform Plan
+        run: |
+          cd terraform/
+          terraform plan \
+            -var="environment=dev" \
+            -var="aws_account_id=${{ secrets.AWS_ACCOUNT_ID }}" \
+            -var="vpc_id=${{ secrets.VPC_ID }}" \
+            -var='private_subnet_ids=["subnet-placeholder"]' \
+            -var="alert_email=${{ secrets.ALERT_EMAIL }}" \
+            -no-color \
+            -out=tfplan
+
+      - name: Upload Terraform plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: terraform/tfplan
+
+  # ---------------------------------------------------------------------------
+  # Stage 3: Deploy (main branch only, manual approval for prod)
+  # ---------------------------------------------------------------------------
+  terraform-apply:
+    name: Terraform Apply (Dev)
+    runs-on: ubuntu-latest
+    needs: terraform-plan
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: dev
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Terraform plan
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan
+          path: terraform/
+
+      - name: Terraform Init
+        run: cd terraform/ && terraform init -input=false
+
+      - name: Terraform Apply
+        run: |
+          cd terraform/
+          terraform apply -auto-approve -input=false tfplan
+          echo "Infrastructure deployed to dev environment"
+
+      - name: Sync Glue job scripts to S3
+        run: |
+          aws s3 sync glue_jobs/ s3://${{ secrets.GLUE_SCRIPTS_BUCKET }}/ncounter-pipeline/ \
+            --sse aws:kms \
+            --exclude "*.pyc" \
+            --exclude "__pycache__/*"
+          echo "Glue scripts uploaded to S3"
